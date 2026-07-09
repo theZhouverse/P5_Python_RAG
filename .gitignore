@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+
+# FAISS 索引（大文件，可重建）
+code/faiss_index.index
+code/id_map.json
+
+# 文档数据（本地上传的 PDF/Word）
+docs/*.pdf
+docs/*.docx
+docs/*.doc
+
+# 环境变量
+.env
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Ollama 模型（太大）
+ollama_models/
