@@ -1,123 +1,177 @@
-# vector_store.py - FAISS版（无需Milvus，自动适配2048维向量）
-import sys
-import json
+from contextlib import contextmanager, suppress
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import time
+
 import mysql.connector
 from mysql.connector import Error
 import ollama
 import faiss
 import numpy as np
-from config import MYSQL_CONFIG, EMBEDDING_CONFIG
 
-# ===================== 配置FAISS保存路径（无需改） =====================
-FAISS_CONFIG = {
-    "index_path": r"D:\projects\python-rag-master\python-rag-master\code\faiss_index.index",
-    "id_map_path": r"D:\projects\python-rag-master\python-rag-master\code\id_map.json"
-}
+from config import EMBEDDING_CONFIG, FAISS_CONFIG, MYSQL_CONFIG, create_ollama_client
 
-# ===================== 从MySQL读取文本片段 =====================
-def get_chunks_from_mysql():
+
+MYSQL_FETCH_SIZE = 512
+
+
+@contextmanager
+def _open_chunk_cursor():
+    conn = mysql.connector.connect(**MYSQL_CONFIG)
     try:
-        conn = mysql.connector.connect(**MYSQL_CONFIG)
-        cursor = conn.cursor(dictionary=True)
-        query_sql = "SELECT id, content FROM doc_chunks ORDER BY id"
-        cursor.execute(query_sql)
-        chunks = cursor.fetchall()
-        
-        if not chunks:
-            print("⚠️ MySQL的doc_chunks表中无文本片段！")
-            sys.exit(0)
-        
-        print(f"✅ 从MySQL读取到 {len(chunks)} 个文本片段！")
-        return chunks
-    
-    except Error as e:
-        print(f"❌ 从MySQL读取片段失败：{e}")
-        raise
+        cursor = conn.cursor(dictionary=True, buffered=False)
+        try:
+            yield conn, cursor
+        finally:
+            with suppress(Error):
+                cursor.close()
     finally:
-        if conn.is_connected():
-            cursor.close()
+        with suppress(Error):
             conn.close()
 
-# ===================== Ollama批量生成向量（适配Qwen 1.8B） =====================
-def generate_embeddings_with_ollama_batch(texts, batch_size=10):
-    """批量生成向量，打印进度，适配2048维"""
-    try:
-        embeddings = []
-        total = len(texts)
-        print(f"🔄 用Qwen 1.8B生成向量（共{total}个片段，2048维）...")
-        
-        for i in range(0, total, batch_size):
-            batch_texts = texts[i:i+batch_size]
-            for idx, text in enumerate(batch_texts):
-                # 调用Ollama生成向量
-                response = ollama.embeddings(
-                    model=EMBEDDING_CONFIG["ollama_model"],
-                    prompt=text
-                )
-                vec = response["embedding"]
-                embeddings.append(vec)
-                
-                # 打印进度
-                current = i + idx + 1
-                print(f"   📌 已处理 {current}/{total} | 向量维度：{len(vec)}")
-            time.sleep(0.5)  # 避免Ollama过载
-        
-        # 转换为numpy数组（FAISS要求）
-        embeddings = np.array(embeddings, dtype=np.float32)
-        print(f"✅ 成功生成 {len(embeddings)} 个向量 | 最终维度：{embeddings.shape[1]}")
-        return embeddings
-    except Exception as e:
-        print(f"❌ Ollama生成向量失败：{e}")
-        raise
 
-# ===================== FAISS创建索引+保存（自动适配维度） =====================
+def get_chunks_from_mysql():
+    with _open_chunk_cursor() as (_, cursor):
+        cursor.execute("SELECT id, content FROM doc_chunks ORDER BY id")
+        return cursor.fetchall()
+
+
+def _create_batch_embedder():
+    model = EMBEDDING_CONFIG["ollama_model"]
+    client = create_ollama_client()
+    embed = getattr(client, "embed", None)
+
+    def embed_batch(batch):
+        nonlocal embed
+        if embed is not None:
+            try:
+                response_vectors = embed(model=model, input=batch, truncate=False)["embeddings"]
+            except ollama.ResponseError as error:
+                # 路由不存在的 404 与模型不存在的 404 使用不同的响应正文。
+                if error.status_code != 404 or error.error.strip() != "404 page not found":
+                    raise
+                embed = None
+        if embed is None:
+            response_vectors = [client.embeddings(model=model, prompt=text)["embedding"] for text in batch]
+
+        vectors = np.asarray(response_vectors, dtype=np.float32)
+        if vectors.ndim != 2 or len(vectors) != len(batch) or vectors.shape[1] == 0:
+            raise ValueError("Ollama 返回的向量数量或形状与本批输入不符")
+        return vectors
+
+    return embed_batch
+
+
+def generate_embeddings_with_ollama_batch(texts, batch_size=None):
+    """按输入顺序返回所有向量。索引构建入口直接消费每批向量。"""
+    if batch_size is None:
+        batch_size = EMBEDDING_CONFIG["batch_size"]
+    if batch_size <= 0:
+        raise ValueError("批量大小必须大于 0")
+    total = len(texts)
+    if total == 0:
+        raise ValueError("没有可生成向量的文本")
+
+    embed_batch = _create_batch_embedder()
+    embeddings = None
+    for start in range(0, total, batch_size):
+        batch = texts[start:start + batch_size]
+        vectors = embed_batch(batch)
+        if embeddings is None:
+            embeddings = np.empty((total, vectors.shape[1]), dtype=np.float32)
+        if vectors.shape[1] != embeddings.shape[1]:
+            raise ValueError("Ollama 返回的向量维度在不同批次之间不一致")
+        end = start + len(batch)
+        embeddings[start:end] = vectors
+        print(f"已处理 {end}/{total} 个片段")
+    return embeddings
+
+
+def _add_vector_batch(index, vectors, ids):
+    vectors = np.asarray(vectors, dtype=np.float32, order="C")
+    if vectors.ndim != 2 or not all(vectors.shape) or len(vectors) != len(ids):
+        raise ValueError("向量必须是非空的二维数组，且行数必须与片段 ID 数量一致")
+    if not np.isfinite(vectors).all():
+        raise ValueError("向量包含非有限数值")
+    if not np.any(vectors, axis=1).all():
+        raise ValueError("向量不能全为零")
+    if np.any(ids < 0):
+        raise ValueError("片段 ID 必须为非负整数")
+    if index is None:
+        index = faiss.IndexIDMap(faiss.IndexFlatIP(vectors.shape[1]))
+    elif vectors.shape[1] != index.d:
+        raise ValueError("Ollama 返回的向量维度在不同批次之间不一致")
+
+    faiss.normalize_L2(vectors)
+    index.add_with_ids(vectors, ids)
+    return index
+
+
+def _publish_index(index):
+    index_path = Path(FAISS_CONFIG["index_path"])
+    with TemporaryDirectory(dir=index_path.parent) as index_dir:
+        pending_index = Path(index_dir) / index_path.name
+        faiss.write_index(index, str(pending_index))
+        pending_index.replace(index_path)
+    print(f"已创建 FAISS 索引，共 {index.ntotal} 个 {index.d} 维向量")
+    print(f"索引路径 {index_path}")
+
+
 def build_faiss_index(vectors, chunk_ids):
-    """创建FAISS索引，无需配置维度，自动适配"""
-    # 1. 获取向量维度（自动识别2048）
-    dim = vectors.shape[1]
-    print(f"📌 开始创建FAISS索引 | 向量维度：{dim}")
-    
-    # 2. 创建余弦相似度索引（和Milvus逻辑一致）
-    index = faiss.IndexFlatIP(dim)  # IP相似度 = 归一化后的余弦相似度
-    faiss.normalize_L2(vectors)     # 归一化，保证余弦相似度准确
-    
-    # 3. 添加向量到索引
-    index.add(vectors)
-    
-    # 4. 保存索引到本地（持久化）
-    faiss.write_index(index, FAISS_CONFIG["index_path"])
-    
-    # 5. 保存向量ID和MySQL chunk_id的映射（后续检索用）
-    id_map = {i: chunk_ids[i] for i in range(len(chunk_ids))}
-    with open(FAISS_CONFIG["id_map_path"], "w", encoding="utf-8") as f:
-        json.dump(id_map, f, ensure_ascii=False)
-    
-    print(f"✅ FAISS索引创建成功！共{index.ntotal}个向量")
-    print(f"📌 索引保存路径：{FAISS_CONFIG['index_path']}")
-    print(f"📌 ID映射保存路径：{FAISS_CONFIG['id_map_path']}")
+    """一次替换索引文件，将归一化向量与 MySQL 片段 ID 一起保存。"""
+    ids = np.asarray(chunk_ids, dtype=np.int64)
+    if ids.ndim != 1 or len(set(ids)) != len(ids):
+        raise ValueError("片段 ID 必须为不重复的非负整数")
+    _publish_index(_add_vector_batch(None, vectors, ids))
 
-# ===================== 主函数（整合所有流程） =====================
+
 def main():
-    start_time = time.time()
-    
-    # 1. 读取MySQL文本片段
-    chunks = get_chunks_from_mysql()
-    chunk_ids = [chunk["id"] for chunk in chunks]
-    contents = [chunk["content"] for chunk in chunks]
-    
-    # 2. 批量生成向量（Qwen 1.8B，2048维）
-    vectors = generate_embeddings_with_ollama_batch(contents)
-    
-    # 3. 构建FAISS索引（自动适配维度）
-    build_faiss_index(vectors, chunk_ids)
-    
-    # 4. 统计耗时
-    total_time = time.time() - start_time
-    print(f"\n🎉 向量入库完成（FAISS）！总耗时：{total_time:.2f}秒")
-    print("💡 后续检索直接用FAISS，无需再管Milvus维度问题！")
+    start_time = time.perf_counter()
+    batch_size = EMBEDDING_CONFIG["batch_size"]
+    if batch_size <= 0:
+        raise ValueError("批量大小必须大于 0")
 
-# ===================== 执行入口 =====================
+    fetch_size = ((MYSQL_FETCH_SIZE + batch_size - 1) // batch_size) * batch_size
+    index = None
+    embed_batch = None
+    last_id = -1
+    next_progress = 1000
+    with _open_chunk_cursor() as (conn, cursor):
+        conn.start_transaction(consistent_snapshot=True, isolation_level="REPEATABLE READ", readonly=True)
+        while True:
+            # 每次读完一页，避免 MySQL 在 Ollama 生成向量时继续往连接写数据。
+            cursor.execute(
+                "SELECT id, content FROM doc_chunks WHERE id > %s ORDER BY id LIMIT %s",
+                (last_id, fetch_size),
+            )
+            chunks = cursor.fetchmany(fetch_size)
+            if not chunks:
+                break
+            ids = np.fromiter((chunk["id"] for chunk in chunks), dtype=np.int64, count=len(chunks))
+            if ids[0] <= last_id or np.any(ids[1:] <= ids[:-1]):
+                raise ValueError("MySQL 片段 ID 必须严格递增")
+            if embed_batch is None:
+                embed_batch = _create_batch_embedder()
+
+            for start in range(0, len(chunks), batch_size):
+                end = start + batch_size
+                texts = [chunk["content"] for chunk in chunks[start:end]]
+                index = _add_vector_batch(index, embed_batch(texts), ids[start:end])
+
+            if index.ntotal >= next_progress:
+                print(f"已索引 {index.ntotal} 个片段")
+                next_progress = index.ntotal + 1000
+            last_id = int(ids[-1])
+            if len(chunks) < fetch_size:
+                break
+
+    if index is None:
+        print("MySQL 的 doc_chunks 表中没有文本片段")
+        return
+    _publish_index(index)
+    print(f"向量入库完成，耗时 {time.perf_counter() - start_time:.2f} 秒")
+
+
 if __name__ == "__main__":
     main()
 

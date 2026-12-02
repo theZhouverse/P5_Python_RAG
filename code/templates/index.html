@@ -37,84 +37,171 @@
         </div>
     </div>
     <script>
-        var reqCounter = 0;
+        function makeElement(tag, className, text) {
+            const element = document.createElement(tag);
+            if (className) element.className = className;
+            if (text !== undefined) element.textContent = text;
+            return element;
+        }
 
-        async function ask() {
-            var q = document.getElementById('question').value.trim();
-            if (!q) return;
-            document.getElementById('question').value = '';
-            document.getElementById('sendBtn').disabled = true;
-
-            var startTime = Date.now();
-            reqCounter++;
-            var myId = 'stream_' + reqCounter;
-
-            var msgs = document.getElementById('messages');
-            var div = document.createElement('div');
-            div.className = 'msg';
-            div.innerHTML = '<div class="msg-q"><b>你：</b>' + q + '</div><div class="msg-a" id="' + myId + '"><span class="status">...</span></div>';
-            msgs.appendChild(div);
-            msgs.scrollTop = msgs.scrollHeight;
-
-            var target = document.getElementById(myId);
+        async function readAnswerEvents(body, onUpdate) {
+            const reader = body.getReader();
+            const decoder = new TextDecoder();
+            const lineBreak = /\r\n?|\n/g;
+            const eventData = [];
+            let buffer = '';
+            let scanOffset = 0;
 
             try {
-                var res = await fetch('/ask', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({question: q})
-                });
-                var reader = res.body.getReader();
-                var decoder = new TextDecoder();
-                var answerText = '';
-                var sourcesDone = [];
-                var simsDone = [];
-
                 while (true) {
-                    var chunk = await reader.read();
-                    if (chunk.done) break;
-                    var text = decoder.decode(chunk.value, {stream: true});
-                    var lines = text.split('\n');
-                    for (var i = 0; i < lines.length; i++) {
-                        var line = lines[i];
-                        if (line.indexOf('data: ') !== 0) continue;
-                        try {
-                            var data = JSON.parse(line.substring(6));
-                            if (data.type === 'status') {
-                                target.innerHTML = '<span class="status">' + data.msg + '</span>';
-                            } else if (data.type === 'token') {
-                                answerText += data.content;
-                                target.innerHTML = '<b>AI：</b>' + answerText;
-                            } else if (data.type === 'done') {
-                                sourcesDone = data.sources || [];
-                                simsDone = data.similarities || [];
-                            } else if (data.type === 'error') {
-                                target.innerHTML = '<span style="color:red">错误：' + data.msg + '</span>';
-                            }
-                        } catch(e) {}
-                    }
-                    msgs.scrollTop = msgs.scrollHeight;
-                }
+                    const {value, done} = await reader.read();
+                    buffer += decoder.decode(value, {stream: !done});
+                    lineBreak.lastIndex = scanOffset;
+                    let lineStart = 0;
+                    let match;
 
-                var elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-                var timeHtml = '<div class="msg-time">耗时 ' + elapsed + ' 秒</div>';
+                    while ((match = lineBreak.exec(buffer)) !== null) {
+                        // A CR at the end of a read may be the first half of CRLF.
+                        if (!done && match[0] === '\r' && lineBreak.lastIndex === buffer.length) break;
+                        const line = buffer.slice(lineStart, match.index);
+                        lineStart = lineBreak.lastIndex;
 
-                if (sourcesDone.length > 0) {
-                    var srcParts = [];
-                    for (var j = 0; j < sourcesDone.length; j++) {
-                        srcParts.push('[片段' + (j+1) + ' 相似度:' + (simsDone[j]||'N/A') + '] ' + sourcesDone[j].content + '...');
+                        if (line.startsWith('data:')) {
+                            eventData.push(line.slice(5).replace(/^ /, ''));
+                        } else if (!line && eventData.length) {
+                            const data = JSON.parse(eventData.join('\n'));
+                            eventData.length = 0;
+                            if (data.type === 'done') return data;
+                            if (data.type === 'error') throw new Error(data.msg || '生成回答失败。');
+                            onUpdate(data);
+                        }
                     }
-                    target.innerHTML = '<b>AI：</b>' + answerText + '<div class="msg-sources" style="margin-top:8px">' + srcParts.join('<br>') + '</div>' + timeHtml;
-                } else if (!target.querySelector('.status')) {
-                    target.innerHTML = '<b>AI：</b>' + answerText + timeHtml;
-                } else {
-                    target.innerHTML = target.innerHTML + timeHtml;
+
+                    if (done) throw new Error('回答流提前结束，请重试。');
+                    buffer = buffer.slice(lineStart);
+                    // Revisit the last character in case it was a trailing CR.
+                    scanOffset = Math.max(0, buffer.length - 1);
                 }
-            } catch(e) {
-                target.innerHTML = '<span style="color:red">错误：' + e.message + '</span>';
+            } finally {
+                reader.cancel().catch(() => {});
+                reader.releaseLock();
+            }
+        }
+
+        async function ask() {
+            const input = document.getElementById('question');
+            const button = document.getElementById('sendBtn');
+            const question = input.value.trim();
+            if (button.disabled || !question) return;
+
+            const startTime = Date.now();
+            const messages = document.getElementById('messages');
+            const message = makeElement('div', 'msg');
+            const prompt = makeElement('div', 'msg-q');
+            const target = makeElement('div', 'msg-a');
+            const status = makeElement('span', 'status', '...');
+            const answer = document.createTextNode('');
+            const renderInterval = 32;
+            const maxPendingChars = 16 * 1024;
+            const pendingTokens = [];
+            let answerStarted = false;
+            let pendingStatus = null;
+            let pendingChars = 0;
+            let frameId = null;
+            let lastRender = -Infinity;
+
+            prompt.append(makeElement('b', '', '你：'), question);
+            target.append(status);
+            message.append(prompt, target);
+            messages.append(message);
+            messages.scrollTop = messages.scrollHeight;
+            button.disabled = true;
+            input.value = '';
+
+            function renderPending() {
+                if (pendingTokens.length) {
+                    if (!answerStarted) {
+                        target.replaceChildren(makeElement('b', '', 'AI：'), answer);
+                        answerStarted = true;
+                    }
+                    answer.appendData(pendingTokens.join(''));
+                    pendingTokens.length = 0;
+                    pendingChars = 0;
+                } else if (pendingStatus !== null && pendingStatus !== status.textContent) {
+                    status.textContent = pendingStatus;
+                }
+                pendingStatus = null;
             }
 
-            document.getElementById('sendBtn').disabled = false;
+            function renderFrame(timestamp) {
+                if (timestamp - lastRender < renderInterval) {
+                    frameId = requestAnimationFrame(renderFrame);
+                    return;
+                }
+                frameId = null;
+                lastRender = timestamp;
+                renderPending();
+                messages.scrollTop = messages.scrollHeight;
+            }
+
+            function flushRendering() {
+                if (frameId !== null) {
+                    cancelAnimationFrame(frameId);
+                    frameId = null;
+                }
+                renderPending();
+            }
+
+            try {
+                const response = await fetch('/ask', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({question})
+                });
+                if (!response.ok) {
+                    const detail = await response.json().catch(() => null);
+                    throw new Error(detail?.error || `请求失败（HTTP ${response.status}）`);
+                }
+                if (!response.body) throw new Error('未收到回答流。');
+
+                const {sources = [], similarities = []} = await readAnswerEvents(response.body, data => {
+                    if (data.type === 'token' && data.content) {
+                        pendingTokens.push(data.content);
+                        pendingChars += data.content.length;
+                        // The buffer stays bounded when animation frames are paused.
+                        if (pendingChars >= maxPendingChars) renderPending();
+                    } else if (data.type === 'status' && !answerStarted) {
+                        pendingStatus = data.msg;
+                    } else {
+                        return;
+                    }
+                    if (frameId === null) frameId = requestAnimationFrame(renderFrame);
+                });
+
+                flushRendering();
+                if (!answerStarted) target.replaceChildren(makeElement('b', '', 'AI：'));
+                if (sources.length) {
+                    const sourceList = makeElement('div', 'msg-sources');
+                    sourceList.style.marginTop = '8px';
+                    sources.forEach((source, index) => {
+                        if (index) sourceList.append(document.createElement('br'));
+                        const score = similarities[index] ?? 'N/A';
+                        sourceList.append(`[片段${index + 1} 相似度:${score}] ${source.content}...`);
+                    });
+                    target.append(sourceList);
+                }
+            } catch (error) {
+                flushRendering();
+                const errorMessage = makeElement('span', '', `错误：${error.message}`);
+                errorMessage.style.color = 'red';
+                if (answerStarted) target.append(errorMessage);
+                else target.replaceChildren(errorMessage);
+            } finally {
+                const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
+                target.append(makeElement('div', 'msg-time', `耗时 ${elapsed} 秒`));
+                messages.scrollTop = messages.scrollHeight;
+                button.disabled = false;
+            }
         }
     </script>
 </body>

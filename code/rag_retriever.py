@@ -1,96 +1,117 @@
-# rag_retriever.py - 完整RAG检索问答（FAISS+Qwen 1.8B）
+"""FAISS 文档检索与命令行问答。"""
+
 import json
-import numpy as np
+from pathlib import Path
+from threading import BoundedSemaphore, Condition
+
+from cachetools import TTLCache, cached
 import faiss
-import ollama
 import mysql.connector
-from mysql.connector import Error
-from config import MYSQL_CONFIG, EMBEDDING_CONFIG
+import numpy as np
 
-# ===================== FAISS配置（和vector_store.py一致） =====================
-FAISS_CONFIG = {
-    "index_path": r"D:\projects\python-rag-master\python-rag-master\code\faiss_index.index",
-    "id_map_path": r"D:\projects\python-rag-master\python-rag-master\code\id_map.json"
-}
+from config import EMBEDDING_CONFIG, FAISS_CONFIG, GENERATION_CONFIG, MYSQL_CONFIG, create_ollama_client
 
-# ===================== 1. 加载FAISS索引和ID映射 =====================
+OLLAMA_CLIENT = create_ollama_client()
+READ_POOL_SIZE = 4
+_read_slots = BoundedSemaphore(READ_POOL_SIZE)
+
+
 def load_faiss_index():
-    """加载已保存的FAISS索引和向量-ID映射"""
-    try:
-        # 加载索引
-        index = faiss.read_index(FAISS_CONFIG["index_path"])
-        # 加载ID映射（FAISS索引ID → MySQL的chunk_id）
-        with open(FAISS_CONFIG["id_map_path"], "r", encoding="utf-8") as f:
-            id_map = json.load(f)
-        # 转换为int（JSON保存的是字符串）
-        id_map = {int(k): int(v) for k, v in id_map.items()}
-        
-        print(f"✅ 加载FAISS索引成功 | 向量总数：{index.ntotal}")
-        return index, id_map
-    except Exception as e:
-        print(f"❌ 加载FAISS索引失败：{e}")
-        raise
+    """读取 FAISS 索引，旧版索引另需读取片段 ID 映射。"""
+    index_path = Path(FAISS_CONFIG["index_path"])
+    if not index_path.is_file():
+        raise FileNotFoundError(f"缺少索引文件 {index_path}，请先运行 vector_store.py")
 
-# ===================== 2. 生成提问的向量（Qwen 1.8B） =====================
+    index = faiss.read_index(str(index_path))
+    if index.metric_type != faiss.METRIC_INNER_PRODUCT:
+        raise ValueError("FAISS 索引必须使用内积度量")
+    if isinstance(index, faiss.IndexIDMap):
+        return index, None
+
+    map_path = Path(FAISS_CONFIG["id_map_path"])
+    with map_path.open(encoding="utf-8") as file:
+        id_map = {int(key): int(value) for key, value in json.load(file).items()}
+
+    if len(id_map) != index.ntotal or any(not 0 <= key < index.ntotal for key in id_map):
+        raise ValueError("FAISS 索引与片段 ID 映射不匹配，请重新建库")
+    return index, id_map
+
+
+def _embed(model, query):
+    response = OLLAMA_CLIENT.embeddings(model=model, prompt=query)
+    vector = np.array([response["embedding"]], dtype=np.float32)
+    if vector.size == 0 or not np.isfinite(vector).all() or not np.any(vector):
+        raise ValueError("Ollama 返回了无效的查询向量")
+    faiss.normalize_L2(vector)
+    return vector
+
+
+_recent_embedding = cached(TTLCache(maxsize=256, ttl=300), condition=Condition())(_embed)
+
+
 def generate_query_embedding(query):
-    """将用户提问转为2048维向量"""
-    try:
-        response = ollama.embeddings(
-            model=EMBEDDING_CONFIG["ollama_model"],
-            prompt=query
-        )
-        # 转换为numpy数组（FAISS要求）
-        query_embedding = np.array([response["embedding"]], dtype=np.float32)
-        # 归一化（和入库时保持一致）
-        faiss.normalize_L2(query_embedding)
-        return query_embedding
-    except Exception as e:
-        print(f"❌ 生成提问向量失败：{e}")
-        raise
+    """短问题的嵌入复用五分钟，同一问题的并发请求共享一次计算。"""
+    model = EMBEDDING_CONFIG["ollama_model"]
+    if len(query) > 4096:
+        return _embed(model, query)
+    return _recent_embedding(model, query).copy()
 
-# ===================== 3. FAISS检索相似向量 =====================
+
+def find_similar_chunks(index, id_map, query_embedding, top_k=3):
+    """以检索顺序返回 (片段 ID, 余弦相似度)。"""
+    if query_embedding.shape != (1, index.d):
+        raise ValueError(f"查询向量维度与 FAISS 索引不匹配，索引需要 {index.d} 维")
+    if top_k <= 0:
+        raise ValueError("top_k 必须大于 0")
+    if not index.ntotal:
+        return []
+    limit = min(top_k, index.ntotal)
+    if id_map is None and isinstance(index, faiss.IndexIDMap):
+        # 单条查询直接用底层索引，仅转换命中的标签，避免 OpenMP 并行转换三个 ID。
+        scores, positions = index.index.search(query_embedding, limit)
+        stored_ids = index.id_map
+        return [
+            (stored_ids.at(int(pos)), float(score))
+            for pos, score in zip(positions[0], scores[0]) if pos >= 0
+        ]
+    scores, labels = index.search(query_embedding, limit)
+    if id_map is None:
+        return [(int(label), float(score)) for label, score in zip(labels[0], scores[0]) if label >= 0]
+    return [
+        (id_map[label], float(score))
+        for label, score in zip(labels[0], scores[0])
+        if label >= 0 and label in id_map
+    ]
+
+
 def search_similar_vectors(index, id_map, query_embedding, top_k=3):
-    """检索最相似的top_k个向量（默认3个）"""
-    try:
-        # 检索：返回距离（相似度）和FAISS索引ID
-        distances, indices = index.search(query_embedding, top_k)
-        # 转换为MySQL的chunk_id
-        chunk_ids = [id_map[idx] for idx in indices[0] if idx in id_map]
-        # 打印检索结果
-        print(f"\n🔍 检索到{len(chunk_ids)}个相似片段 | 相似度：{[1-d for d in distances[0]]}")
-        return chunk_ids
-    except Exception as e:
-        print(f"❌ 检索相似向量失败：{e}")
-        raise
+    hits = find_similar_chunks(index, id_map, query_embedding, top_k)
+    scores = [round(score, 4) for _, score in hits]
+    print(f"检索到 {len(hits)} 个相似片段，余弦相似度：{scores}")
+    return [chunk_id for chunk_id, _ in hits]
 
-# ===================== 4. 从MySQL获取原文 =====================
+
+def fetch_chunks_by_ids(chunk_ids):
+    """按 FAISS 排名返回仍存在于 MySQL 中的原文片段。"""
+    if not chunk_ids:
+        return []
+    placeholders = ", ".join(["%s"] * len(chunk_ids))
+    with _read_slots, mysql.connector.connect(
+        **MYSQL_CONFIG, pool_name="rag_read", pool_size=READ_POOL_SIZE,
+        autocommit=True, pool_reset_session=False,
+    ) as conn:
+        with conn.cursor(dictionary=True) as cursor:
+            cursor.execute(f"SELECT id, content FROM doc_chunks WHERE id IN ({placeholders})", chunk_ids)
+            rows_by_id = {row["id"]: row for row in cursor.fetchall()}
+    return [rows_by_id[chunk_id] for chunk_id in chunk_ids if chunk_id in rows_by_id]
+
+
 def get_chunks_from_mysql_by_ids(chunk_ids):
-    """根据chunk_id从MySQL获取原文片段"""
-    try:
-        conn = mysql.connector.connect(**MYSQL_CONFIG)
-        cursor = conn.cursor(dictionary=True)
-        # 拼接查询SQL（批量查多个ID）
-        placeholders = ", ".join(["%s"] * len(chunk_ids))
-        query_sql = f"SELECT id, content FROM doc_chunks WHERE id IN ({placeholders})"
-        cursor.execute(query_sql, chunk_ids)
-        chunks = cursor.fetchall()
-        
-        # 拼接原文（作为回答的上下文）
-        context = "\n\n".join([chunk["content"] for chunk in chunks])
-        print(f"✅ 获取原文成功 | 总长度：{len(context)}字")
-        return context
-    except Error as e:
-        print(f"❌ 从MySQL获取原文失败：{e}")
-        raise
-    finally:
-        if conn.is_connected():
-            cursor.close()
-            conn.close()
+    return "\n\n".join(row["content"] for row in fetch_chunks_by_ids(chunk_ids))
 
-# ===================== 5. Qwen 1.8B生成回答（基于原文） =====================
+
 def generate_answer(query, context):
-    """基于检索到的原文，生成精准回答"""
-    # 精心设计的Prompt（减少幻觉，强制基于原文回答）
+    """使用生成模型回答文档相关的问题。"""
     prompt = f"""请严格基于以下文档片段回答问题，不要编造信息：
 
 【文档片段】
@@ -105,52 +126,28 @@ def generate_answer(query, context):
 3. 如果文档中没有相关信息，直接说“文档中未找到相关信息”。
 
 【回答】："""
-    
-    try:
-        print("\n🤖 正在生成回答（Qwen 1.8B）...")
-        response = ollama.generate(
-            model=EMBEDDING_CONFIG["ollama_model"],
-            prompt=prompt,
-            stream=False  # 非流式输出，新手友好
-        )
-        return response["response"]
-    except Exception as e:
-        print(f"❌ 生成回答失败：{e}")
-        raise
+    response = OLLAMA_CLIENT.generate(
+        model=GENERATION_CONFIG["model"], prompt=prompt, stream=False, think=GENERATION_CONFIG["think"]
+    )
+    return response["response"]
 
-# ===================== 主函数：串联全流程 =====================
+
 def main():
-    # 1. 加载FAISS索引
     index, id_map = load_faiss_index()
-    
-    # 2. 接收用户提问
-    query = input("\n💬 请输入你的问题：")
+    query = input("\n请输入你的问题：").strip()
     if not query:
-        print("❌ 问题不能为空！")
+        print("问题不能为空")
         return
-    
-    # 3. 生成提问向量
-    query_embedding = generate_query_embedding(query)
-    
-    # 4. 检索相似向量
-    chunk_ids = search_similar_vectors(index, id_map, query_embedding)
-    if not chunk_ids:
-        print("❌ 未检索到相似片段！")
-        return
-    
-    # 5. 获取原文
-    context = get_chunks_from_mysql_by_ids(chunk_ids)
-    
-    # 6. 生成回答
-    answer = generate_answer(query, context)
-    
-    # 7. 打印最终结果
-    print("\n" + "="*50)
-    print(f"💡 问题：{query}")
-    print(f"\n✅ 回答：\n{answer}")
-    print("="*50)
 
-# ===================== 执行入口 =====================
+    query_embedding = generate_query_embedding(query)
+    chunk_ids = search_similar_vectors(index, id_map, query_embedding)
+    context = get_chunks_from_mysql_by_ids(chunk_ids)
+    if not context:
+        print("未找到可用的文档片段")
+        return
+
+    print(f"\n问题：{query}\n\n回答：\n{generate_answer(query, context)}")
+
+
 if __name__ == "__main__":
     main()
-

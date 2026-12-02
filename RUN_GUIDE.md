@@ -12,7 +12,7 @@ PDF/Word文档 → 文本拆分 → MySQL存储 → Ollama(Qwen)向量化 → FA
 
 | 组件 | 版本/路径 | 状态 |
 |------|-----------|------|
-| MySQL | 8.0.46 @ `D:\mysql-8.0.46-winx64` | root/123456, 库 `tuya_rag` 已建 |
+| MySQL | 8.0.46 @ `D:\mysql-8.0.46-winx64` | 账号 `root`，密码由 `RAG_MYSQL_PASSWORD` 提供, 库 `tuya_rag` 已建 |
 | Ollama | 0.24.0 @ `%LOCALAPPDATA%\Programs\Ollama` | 模型 `qwen:1.8b` 已拉, 存 `D:\ollama_models` |
 | Python | 3.10.1 @ `D:\Python3.10.1\python.exe` | 依赖已全装 |
 | GPU | RTX 3060 Laptop 6GB | 驱动 546.30, Ollama 100% GPU |

@@ -8,7 +8,7 @@
 | 安装路径 | `D:\mysql-8.0.46-winx64\mysql-8.0.46-winx64` |
 | 配置文件 | `D:\mysql-8.0.46-winx64\mysql-8.0.46-winx64\my.ini` |
 | 端口 | 3306 |
-| root 密码 | 123456 |
+| root 密码 | 通过 `RAG_MYSQL_PASSWORD` 设置，可写入本地 `code/.env` |
 | 数据库 | tuya_rag |
 | 表 | doc_chunks (id, doc_name, page_num, content, create_time) |
 | 启动方式 | `Start-Process "D:\mysql-8.0.46-winx64\mysql-8.0.46-winx64\bin\mysqld.exe" -WindowStyle Hidden` |

@@ -1,0 +1,9 @@
+cachetools>=6
+faiss-cpu
+Flask
+mysql-connector-python
+numpy
+ollama>=0.6.2
+PyMuPDF
+python-docx
+python-dotenv
